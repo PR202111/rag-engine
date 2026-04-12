@@ -1,188 +1,185 @@
 import numpy as np
 import faiss
-from sqlalchemy import select, text
-from database import SessionLocal, engine
-from models import Document
 import pickle
 import os
-import faiss
+from sqlalchemy import text
+from database import SessionLocal, engine
+from models import Document, PDF
+import shutil
+from sqlalchemy import asc
+from config import settings
+
+VECTOR_STORE_DIR = "VectorStore"
+
 
 class VectorStore:
-    def __init__(self, backend="memory", dim=384, index_type="flat"):
+    def __init__(self, backend="memory", dim=settings.model_dim):
         self.backend = backend
         self.dim = dim
-        self.index_type = index_type
+        self.pdf_id = None
 
         if backend == "memory":
             self._init_faiss()
-
         elif backend == "pgvector":
-            self.Session = SessionLocal
-
+            pass
         else:
             raise ValueError("Invalid backend")
+        
+        self.Session = SessionLocal
 
-    # -----------------------------
-    # FAISS INIT
-    # -----------------------------
+
     def _init_faiss(self):
-        if self.index_type == "flat":
-            self.index = faiss.IndexFlatL2(self.dim)
-
-        elif self.index_type == "ivf" or self.index_type == "hnsw":
-            raise ValueError("HNSW not stable on this setup. Use 'flat' or 'ivf'")
-            
-        else:
-            raise ValueError("Invalid index type")
-
+        self.index = faiss.IndexFlatIP(self.dim)
         self.metadata = []
-        self.is_trained = False
 
-    # -----------------------------
-    # ADD
-    # -----------------------------
+
+    def create_pdf(self, name, meta=None):
+        session = self.Session()
+
+        pdf = PDF(name=name,backend = self.backend ,meta=meta or {})
+        session.add(pdf)
+        session.commit()
+        session.refresh(pdf)
+        session.close()
+
+        self.pdf_id = pdf.id
+
+        return pdf.id
+
+
     def add(self, embeddings, metadata_list):
+
         if self.backend == "memory":
             self._add_faiss(embeddings, metadata_list)
+
         else:
+            if self.pdf_id is None:
+                raise ValueError("pdf_id required for pgvector")
+
             self._add_pgvector(embeddings, metadata_list)
 
-    def _add_faiss(self, embeddings, metadata_list):
-        embeddings = np.array(embeddings).astype("float32")
 
-        # normalize for cosine similarity
+    def _add_faiss(self, embeddings, metadata_list):
+
+        embeddings = np.array(embeddings).astype("float32")
         faiss.normalize_L2(embeddings)
 
-        if hasattr(self.index, "train") and not self.is_trained:
-            self.index.train(embeddings)
-            self.is_trained = True
-
         self.index.add(embeddings)
+
+        # enforce consistent schema
+        for meta in metadata_list:
+            meta.setdefault("chunk_id", None)
+            meta.setdefault("page", None)
+            meta.setdefault("content", None)
+
         self.metadata.extend(metadata_list)
 
+
     def _add_pgvector(self, embeddings, metadata_list):
+
         session = self.Session()
 
         try:
-            docs = [
-                Document(
-                    content=meta["content"],
-                    embedding=emb.tolist(),
-                    meta=meta,
-                    source=meta.get("source")  # ✅ important
+            docs = []
+
+            for emb, meta in zip(embeddings, metadata_list):
+
+                docs.append(
+                    Document(
+                        pdf_id=self.pdf_id,
+                        content=meta["content"],
+                        embedding=emb.tolist(),
+                        meta=meta
+                    )
                 )
-                for emb, meta in zip(embeddings, metadata_list)
-            ]
 
             session.add_all(docs)
             session.commit()
 
-        except Exception as e:
+        except Exception:
             session.rollback()
-            raise e
+            raise
 
         finally:
             session.close()
 
-    # -----------------------------
-    # SEARCH
-    # -----------------------------
-    def search(self, query_embedding, top_k=5):
+
+    def search(self, query_embedding,pdf_id:int,top_k=5):
+
         if self.backend == "memory":
             return self._search_faiss(query_embedding, top_k)
         else:
-            return self._search_pgvector(query_embedding, top_k)
+            if pdf_id is None:
+                    raise ValueError("pdf_id required for pgvector")
+            return self._search_pgvector(query_embedding, top_k, pdf_id)
 
-    # FAISS SEARCH
+
+    
     def _search_faiss(self, query_embedding, top_k):
-        query = np.array([query_embedding]).astype("float32")
 
-        # normalize query
+        if self.index.ntotal == 0:
+            return []
+
+        query = np.array([query_embedding]).astype("float32")
         faiss.normalize_L2(query)
 
-        distances, indices = self.index.search(query, top_k)
+        scores, indices = self.index.search(query, top_k)
 
-        return [
-            {
-                "score": float(1 - distances[0][i]),
-                "data": self.metadata[idx]
-            }
-            for i, idx in enumerate(indices[0])
-            if idx != -1
-        ]
+        results = []
 
-    # PGVECTOR SEARCH (FIXED)
-    def _search_pgvector(self, query_embedding, top_k):
+        for i, idx in enumerate(indices[0]):
+            if idx == -1:
+                continue
+
+            meta = self.metadata[idx]
+
+            results.append({
+                "score": float(scores[0][i]),  # already cosine similarity
+                "pdf_id": meta.get("pdf_id"),
+                "meta": meta
+            })
+
+        return results
+
+
+    def _search_pgvector(self, query_embedding, top_k, pdf_id):
+
         session = self.Session()
 
         try:
-            # normalize query for cosine similarity
-            query = np.array(query_embedding).astype("float32")
-            faiss.normalize_L2(query.reshape(1, -1))
-            query = query.tolist()
+            query_embedding = list(query_embedding)
 
-            distance = Document.embedding.cosine_distance(query)
-
-            stmt = (
-                select(
-                    Document.id,
-                    Document.content,
-                    Document.meta,
-                    distance.label("distance")
-                )
-                .order_by(distance)
-                .limit(top_k)
+            query = session.query(
+                Document,
+                Document.embedding.cosine_distance(query_embedding).label("distance")
             )
 
-            results = session.execute(stmt).fetchall()
+            if pdf_id is not None:
+                query = query.filter(Document.pdf_id == pdf_id)
+
+            results = query.order_by(asc("distance")).limit(top_k).all()
 
             return [
                 {
-                    "id": r.id,
-                    "content": r.content,
-                    "meta": r.meta,
-                    "score": float(1 - r.distance)
+                    "id": doc.id,
+                    "pdf_id": doc.pdf_id,
+                    "score": float(1 - distance),
+                    "meta": doc.meta
                 }
-                for r in results
+                for doc, distance in results
             ]
 
         finally:
             session.close()
 
-    # -----------------------------
-    # INDEX (PGVECTOR)
-    # -----------------------------
-    def create_index(self):
-        if self.backend != "pgvector":
-            return
 
-        with engine.connect() as conn:
+    def save(self):
 
-            if self.index_type == "hnsw":
-                conn.execute(text("""
-                    CREATE INDEX IF NOT EXISTS documents_embedding_idx
-                    ON documents
-                    USING hnsw (embedding vector_cosine_ops)
-                    WITH (m = 16, ef_construction = 64);
-                """))
-
-            elif self.index_type == "ivfflat":
-                conn.execute(text("""
-                    CREATE INDEX IF NOT EXISTS documents_embedding_idx
-                    ON documents
-                    USING ivfflat (embedding vector_cosine_ops)
-                    WITH (lists = 100);
-                """))
-
-            conn.execute(text("ANALYZE documents;"))
-
-        # -----------------------------
-    # SAVE (FAISS)
-    # -----------------------------
-    def save(self, path="vector_store"):
         if self.backend != "memory":
             return
+        name = f"pdf_ID{self.pdf_id}"
 
+        path = f"{VECTOR_STORE_DIR}/{name}"
         os.makedirs(path, exist_ok=True)
 
         faiss.write_index(self.index, f"{path}/index.faiss")
@@ -191,14 +188,116 @@ class VectorStore:
             pickle.dump(self.metadata, f)
 
 
-    # -----------------------------
-    # LOAD (FAISS)
-    # -----------------------------
-    def load(self, path="vector_store"):
+    def load(self, pdf_id:int):
+
         if self.backend != "memory":
             return
+        
+        name = f"pdf_ID{pdf_id}"
+        path = f"{VECTOR_STORE_DIR}/{name}"
 
         self.index = faiss.read_index(f"{path}/index.faiss")
 
         with open(f"{path}/metadata.pkl", "rb") as f:
             self.metadata = pickle.load(f)
+
+
+
+    def delete_pdf(self, pdf_id:int):
+        """
+        Deletes PDF from both PGVector and FAISS.
+        """
+
+        if pdf_id is None:
+                raise ValueError("No Pdf_ID passed")
+        session = self.Session()
+
+        if self.backend == "pgvector":
+            
+
+            try:
+                doc_deleted = session.query(Document).filter(
+                    Document.pdf_id == pdf_id
+                ).delete()
+
+                pdf_deleted = session.query(PDF).filter(
+                    PDF.id == pdf_id
+                ).delete()
+
+                session.commit()
+
+                if pdf_deleted == 0:
+                    raise ValueError(f"No PDF found with id={pdf_id}")
+
+                return {
+                    "deleted_docs": doc_deleted,
+                    "deleted_pdf": pdf_id
+                }
+
+            finally:
+                session.close()
+
+
+        else:
+            pdf_deleted = session.query(PDF).filter(
+                    PDF.id == pdf_id
+                ).delete()
+
+            session.commit()
+            name = f"pdf_ID{pdf_id}"
+            path = f"{VECTOR_STORE_DIR}/{name}"
+
+            if not os.path.exists(path):
+                raise ValueError(f"No local PDF store found: {name}")
+
+            # delete entire folder
+            shutil.rmtree(path)
+
+            return {
+                "deleted_local_store": name
+            }
+
+
+    def create_index(self, index_type="flat"):
+        """
+        index_type:
+            - "hnsw"    → best performance (recommended)
+            - "ivfflat" → good balance
+            - "flat"    → exact search (slow, but safe default)
+        """
+
+        if self.backend != "pgvector":
+            return
+
+        with engine.connect() as conn:
+
+
+            if index_type == "hnsw":
+                conn.execute(text("""
+                    CREATE INDEX IF NOT EXISTS documents_embedding_hnsw_idx
+                    ON documents
+                    USING hnsw (embedding vector_cosine_ops)
+                    WITH (m = 16, ef_construction = 64);
+                """))
+
+
+            elif index_type == "ivfflat":
+                conn.execute(text("""
+                    CREATE INDEX IF NOT EXISTS documents_embedding_ivf_idx
+                    ON documents
+                    USING ivfflat (embedding vector_cosine_ops)
+                    WITH (lists = 100);
+                """))
+
+            
+            elif index_type == "flat":
+                pass
+
+            else:
+                raise ValueError("Invalid index_type: choose hnsw | ivfflat | flat")
+
+            # always analyze
+            conn.execute(text("ANALYZE documents;"))
+        
+
+        

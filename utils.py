@@ -7,10 +7,7 @@ def text_formatter(text: str)->str:
     text = re.sub(r'[\x00-\x1F\x7F-\x9F]', ' ', text)
     text = text.replace("\n"," ").strip()
     text = re.sub(r'\s+', ' ', text)
-
     return text.strip()
-
-
 
 
 def open_read_pdf(pdf_path: str)->list[dict]:

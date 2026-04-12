@@ -4,7 +4,8 @@ import numpy as np
 import nltk
 from spacy.lang.en import English
 import re
-
+from config import settings
+MAX_DEPTH = 5
 
 class Chunking:
     def __init__(self, strategy, pages_and_text):
@@ -22,7 +23,7 @@ class Chunking:
 
         # Load embedding model only for semantic chunking
         if self.strategy in ["semantic","hybrid-semantic"]:
-            self.semantic_model = SentenceTransformer("all-MiniLM-L6-v2")
+            self.semantic_model = SentenceTransformer(settings.semantic_model)
 
         # SpaCy sentence splitter
         if self.strategy == "sentence-chunking":
@@ -31,22 +32,23 @@ class Chunking:
             
 
     def _apply_overlap(self, chunks, overlap_size=50):
+
         if overlap_size <= 0 or len(chunks) <= 1:
             return chunks
 
         overlapped_chunks = []
 
-        for i in range(len(chunks)):
+        for i, chunk in enumerate(chunks):
             if i == 0:
-                overlapped_chunks.append(chunks[i])
-            else:
-                prev_words = chunks[i - 1].split()   
-                curr_words = chunks[i].split()
+                overlapped_chunks.append(chunk)
+                continue
 
-                overlap = prev_words[-overlap_size:] if len(prev_words) >= overlap_size else prev_words
+            prev_words = chunks[i - 1].split()
+            curr_words = chunk.split()
 
-                new_chunk = " ".join(overlap + curr_words)
-                overlapped_chunks.append(new_chunk)
+            overlap = prev_words[-overlap_size:] if len(prev_words) >= overlap_size else prev_words
+
+            overlapped_chunks.append(" ".join(overlap + curr_words))
 
         return overlapped_chunks
 
@@ -124,9 +126,7 @@ class Chunking:
 
             if sim >= similarity_threshold and chunk_token_count < max_token:
                 current_chunk.append(sentences[i])
-                current_embedding = np.mean(
-                    [current_embedding, embeddings[i]], axis=0
-                )
+                current_embedding = embeddings[i]
             else:
                 chunks.append(" ".join(current_chunk))
                 current_chunk = [sentences[i]]
@@ -144,8 +144,8 @@ class Chunking:
         max_chunk_size: int = 500,
         min_chunk_size: int = 100,
     ):
-        def split_chunk(chunk: str):
-            if len(chunk) <= max_chunk_size:
+        def split_chunk(chunk: str,depth=0):
+            if len(chunk) <= max_chunk_size or depth >= MAX_DEPTH:
                 return [chunk]
 
             # Split by paragraphs
@@ -154,7 +154,7 @@ class Chunking:
                 results = []
                 for section in sections:
                     if section.strip():
-                        results.extend(split_chunk(section.strip()))
+                        results.extend(split_chunk(section.strip(),depth+1))
                 return results
 
             # Split by lines
@@ -163,7 +163,7 @@ class Chunking:
                 results = []
                 for section in sections:
                     if section.strip():
-                        results.extend(split_chunk(section.strip()))
+                        results.extend(split_chunk(section.strip(),depth+1))
                 return results
 
             # Sentence fallback
@@ -200,7 +200,7 @@ class Chunking:
     def _hybrid_semantic_chunk_text(
     self,
     text: str,
-    similarity_threshold: float = 0.75,
+    similarity_threshold: float = 0.6,
     max_chunk_size: int = 500,
     min_chunk_size: int = 100,
 ):
@@ -226,8 +226,9 @@ class Chunking:
 
         return final_chunks
 
-    def chunk(self,overlap_size=100):
+    def chunk(self,overlap_size=0):
         all_chunks = []
+        chunk_counter = 0
 
         for idx, page in enumerate(self.pages_and_text):
             raw_text = page["text"]
@@ -252,14 +253,16 @@ class Chunking:
                 
             else:
                 raise ValueError("Invalid strategy")
+            if overlap_size:
+                chunks = self._apply_overlap(chunks, overlap_size)
 
-            chunks = self._apply_overlap(chunks, overlap_size)
 
-            # Attach metadata
-            for chunk in chunks:
+            for c_idx, chunk in enumerate(chunks):
                 all_chunks.append({
                     "content": chunk,
-                    "page": page.get("page_number", idx)
+                    "page": page.get("page_number", idx),
+                    "chunk_id":chunk_counter
                 })
+                chunk_counter += 1
 
         return all_chunks

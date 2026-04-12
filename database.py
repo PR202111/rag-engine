@@ -10,8 +10,6 @@ SQLALCHEMY_DATABASE_URL = (
     f"{settings.database_name}"
 )
 
-print(SQLALCHEMY_DATABASE_URL)
-
 engine = create_engine(SQLALCHEMY_DATABASE_URL)
 
 SessionLocal = sessionmaker(
@@ -23,10 +21,4 @@ SessionLocal = sessionmaker(
 Base = declarative_base()
 
 
-def get_db():
-    db = SessionLocal()
-    try:
-        yield db
-    finally:
-        db.close()
 
